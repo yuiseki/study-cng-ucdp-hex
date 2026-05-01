@@ -1,0 +1,476 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>ucdp-hex-cng viewer</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link
+      href="https://unpkg.com/maplibre-gl@5/dist/maplibre-gl.css"
+      rel="stylesheet"
+    />
+    <style>
+      :root {
+        color-scheme: light;
+      }
+      body {
+        margin: 0;
+        padding: 0;
+        font-family:
+          system-ui,
+          -apple-system,
+          sans-serif;
+      }
+      #map {
+        position: absolute;
+        top: 0;
+        bottom: 0;
+        width: 100%;
+      }
+      .panel {
+        position: absolute;
+        /*
+         * deck.gl's MapboxOverlay inserts its own canvas above the
+         * MapLibre canvas, and that canvas captures pointer events at
+         * its default stacking. Bump our HTML control panels above
+         * both canvases so dropdowns / sliders stay clickable.
+         */
+        z-index: 10;
+        background: rgba(255, 255, 255, 0.92);
+        padding: 10px 14px;
+        border-radius: 6px;
+        box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2);
+        font-size: 13px;
+      }
+      #info {
+        top: 10px;
+        left: 10px;
+        max-width: 360px;
+      }
+      #info h1 {
+        margin: 0 0 6px 0;
+        font-size: 14px;
+      }
+      #info code {
+        background: #eee;
+        padding: 1px 4px;
+        border-radius: 3px;
+        font-size: 12px;
+      }
+      #info dl {
+        margin: 6px 0 0 0;
+      }
+      #info dt {
+        font-weight: 600;
+        margin-top: 4px;
+        color: #555;
+      }
+      #info dd {
+        margin: 0 0 2px 0;
+      }
+      #legend {
+        bottom: 30px;
+        left: 10px;
+        font-size: 12px;
+      }
+      .legend-row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        margin: 3px 0;
+      }
+      .legend-swatch {
+        width: 16px;
+        height: 16px;
+        border: 1px solid rgba(0, 0, 0, 0.3);
+      }
+      #controls {
+        top: 10px;
+        right: 50px;
+        font-size: 12px;
+        min-width: 280px;
+      }
+      #controls label {
+        display: block;
+        margin: 6px 0;
+      }
+      #controls select,
+      #controls input[type="range"] {
+        width: 100%;
+        vertical-align: middle;
+      }
+      .year-row {
+        display: flex;
+        gap: 8px;
+        align-items: center;
+      }
+      .year-row > * {
+        flex: 1;
+      }
+      #tooltip {
+        position: absolute;
+        z-index: 2;
+        background: rgba(255, 255, 255, 0.95);
+        padding: 6px 10px;
+        border-radius: 4px;
+        font-size: 12px;
+        pointer-events: none;
+        box-shadow: 0 2px 8px rgba(0, 0, 0, 0.3);
+        display: none;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="map"></div>
+    <div id="tooltip"></div>
+
+    <div id="info" class="panel">
+      <h1>ucdp-hex-cng</h1>
+      <dl id="meta">
+        <dt>server</dt>
+        <dd><code id="server-url"></code></dd>
+        <dt>data</dt>
+        <dd>UCDP GED <code id="release"></code></dd>
+        <dt>filter</dt>
+        <dd><code id="current-filter"></code></dd>
+        <dt>indicator / resolution / hexes</dt>
+        <dd>
+          <code id="current-indicator"></code> /
+          res <code id="current-res"></code> /
+          <code id="current-count"></code>
+        </dd>
+      </dl>
+      <p style="margin: 8px 0 0 0; color: #666; font-size: 11px">
+        rendered with deck.gl H3HexagonLayer over MapLibre. cell ids
+        are resolved to spherical hexagons on the client; the server
+        only ships ids and counts via <code>/aggregate</code>.
+      </p>
+    </div>
+
+    <div id="legend" class="panel">
+      <div style="font-weight: 600; margin-bottom: 4px">
+        <span id="legend-title">event_count</span>
+      </div>
+      <div id="legend-rows"></div>
+    </div>
+
+    <div id="controls" class="panel">
+      <label>
+        indicator
+        <select id="indicator">
+          <option value="event_count">event_count</option>
+          <option value="total_deaths">total_deaths (best estimate)</option>
+          <option value="civilian_deaths">civilian_deaths</option>
+        </select>
+      </label>
+      <label>
+        type of violence
+        <select id="tov">
+          <option value="">all</option>
+          <option value="1">1: state-based armed conflict</option>
+          <option value="2">2: non-state conflict</option>
+          <option value="3">3: one-sided violence</option>
+        </select>
+      </label>
+      <label>
+        year range
+        <div class="year-row">
+          <input type="number" id="year-min" min="1989" max="2024" step="1" />
+          <span>—</span>
+          <input type="number" id="year-max" min="1989" max="2024" step="1" />
+        </div>
+      </label>
+      <label>
+        opacity
+        <input type="range" id="opacity" min="0" max="100" value="80" />
+      </label>
+    </div>
+
+    <!--
+      h3-js@4 must load before deck.gl: deck.gl@9's bundle treats h3-js
+      as a peer dependency and resolves it through globalThis.h3, which
+      h3-js's UMD build registers on load. Without this, the
+      H3HexagonLayer crashes with `getResolution is not a function`.
+    -->
+    <script src="https://unpkg.com/h3-js@4/dist/h3-js.umd.js"></script>
+    <script src="https://unpkg.com/maplibre-gl@5/dist/maplibre-gl.js"></script>
+    <script src="https://unpkg.com/deck.gl@9/dist.min.js"></script>
+    <script>
+      const params = new URLSearchParams(window.location.search);
+      const tileServer = (
+        params.get("server") || "https://ucdp-hex-cng.yuiseki.com"
+      ).replace(/\/+$/, "");
+      const initialIndicator = params.get("indicator") || "event_count";
+      const initialTov = params.get("type_of_violence") || "";
+      const initialYearMin = params.get("year_min") || "2014";
+      const initialYearMax = params.get("year_max") || "2024";
+
+      document.getElementById("server-url").textContent = tileServer;
+
+      // Same shape as the server's `default_resolution_for_zoom`.
+      // Keeping the mapping client-side lets the H3HexagonLayer drive
+      // its own data fetches without round-tripping zoom -> server.
+      function resolutionForZoom(z) {
+        return Math.max(1, Math.min(9, Math.floor(z) - 2));
+      }
+
+      // [r,g,b,a] colour ramps. Same buckets as the (deprecated) MVT
+      // viewer so the legend stays comparable.
+      const RAMPS = {
+        event_count: [
+          { upTo: 1,    rgba: [0, 0, 0, 0],         label: "0" },
+          { upTo: 5,    rgba: [255, 245, 177, 200], label: "1 – 4" },
+          { upTo: 20,   rgba: [254, 217, 118, 220], label: "5 – 19" },
+          { upTo: 100,  rgba: [253, 141, 60, 230],  label: "20 – 99" },
+          { upTo: 500,  rgba: [227, 26, 28, 240],   label: "100 – 499" },
+          { upTo: Infinity, rgba: [128, 0, 38, 250], label: "500+" },
+        ],
+        total_deaths: [
+          { upTo: 1,     rgba: [0, 0, 0, 0],         label: "0" },
+          { upTo: 10,    rgba: [255, 245, 177, 200], label: "1 – 9" },
+          { upTo: 100,   rgba: [254, 217, 118, 220], label: "10 – 99" },
+          { upTo: 1000,  rgba: [253, 141, 60, 230],  label: "100 – 999" },
+          { upTo: 10000, rgba: [227, 26, 28, 240],   label: "1k – 9.9k" },
+          { upTo: Infinity, rgba: [128, 0, 38, 250], label: "10k+" },
+        ],
+        civilian_deaths: [
+          { upTo: 1,     rgba: [0, 0, 0, 0],         label: "0" },
+          { upTo: 10,    rgba: [255, 245, 177, 200], label: "1 – 9" },
+          { upTo: 100,   rgba: [254, 217, 118, 220], label: "10 – 99" },
+          { upTo: 1000,  rgba: [253, 141, 60, 230],  label: "100 – 999" },
+          { upTo: 10000, rgba: [227, 26, 28, 240],   label: "1k – 9.9k" },
+          { upTo: Infinity, rgba: [128, 0, 38, 250], label: "10k+" },
+        ],
+      };
+      const TRANSPARENT = [0, 0, 0, 0];
+
+      function colorForValue(value, indicator) {
+        const ramp = RAMPS[indicator];
+        const v = Number(value) || 0;
+        for (const band of ramp) {
+          if (v < band.upTo) return band.rgba;
+        }
+        return ramp[ramp.length - 1].rgba;
+      }
+
+      function renderLegend(indicator) {
+        const ramp = RAMPS[indicator];
+        document.getElementById("legend-title").textContent = indicator;
+        const root = document.getElementById("legend-rows");
+        root.innerHTML = "";
+        for (const b of ramp) {
+          const row = document.createElement("div");
+          row.className = "legend-row";
+          const cssRgba = `rgba(${b.rgba[0]}, ${b.rgba[1]}, ${b.rgba[2]}, ${b.rgba[3] / 255})`;
+          row.innerHTML = `
+            <div class="legend-swatch" style="background: ${cssRgba}"></div>
+            <div>${b.label}</div>
+          `;
+          root.appendChild(row);
+        }
+      }
+
+      const state = {
+        indicator: initialIndicator,
+        tov: initialTov,
+        yearMin: initialYearMin,
+        yearMax: initialYearMax,
+        hexes: [],
+        opacity: 0.8,
+        resolution: 1,
+      };
+
+      function setFilterDisplay() {
+        const parts = [];
+        if (state.tov)     parts.push(`type=${state.tov}`);
+        if (state.yearMin) parts.push(`year>=${state.yearMin}`);
+        if (state.yearMax) parts.push(`year<=${state.yearMax}`);
+        document.getElementById("current-filter").textContent = parts.length
+          ? parts.join(" & ")
+          : "(none)";
+        document.getElementById("current-indicator").textContent = state.indicator;
+        document.getElementById("current-res").textContent = state.resolution;
+        document.getElementById("current-count").textContent = state.hexes.length;
+      }
+
+      function syncStateToUrl() {
+        const url = new URL(window.location.href);
+        const set = (k, v) => {
+          if (v === "" || v === null || v === undefined) {
+            url.searchParams.delete(k);
+          } else {
+            url.searchParams.set(k, v);
+          }
+        };
+        set("indicator", state.indicator);
+        set("type_of_violence", state.tov);
+        set("year_min", state.yearMin);
+        set("year_max", state.yearMax);
+        window.history.replaceState(null, "", url.toString());
+      }
+
+      // Show release info asynchronously.
+      fetch(`${tileServer}/health`)
+        .then((r) => r.json())
+        .then((j) => {
+          const u = j.ucdp || {};
+          const range = u.year_min && u.year_max
+            ? `${u.year_min}..${u.year_max}`
+            : "?";
+          document.getElementById("release").textContent =
+            `v25.1 (${u.events || "?"} events, ${range})`;
+        })
+        .catch(() => {
+          document.getElementById("release").textContent = "(server offline)";
+        });
+
+      const map = new maplibregl.Map({
+        container: "map",
+        style: "./style.json",
+        center: [40, 30],
+        zoom: 4,
+        bearing: 0,
+        pitch: 0,
+        hash: true,
+      });
+      map.addControl(
+        new maplibregl.NavigationControl({ visualizePitch: false }),
+        "top-right",
+      );
+      map.addControl(new maplibregl.ScaleControl(), "bottom-left");
+
+      // We rebuild the layer object whenever indicator / opacity / data
+      // changes; deck.gl's `getFillColor` is a closure over `state`.
+      function buildHexLayer() {
+        return new deck.H3HexagonLayer({
+          id: "ucdp-hex",
+          data: state.hexes,
+          getHexagon: (d) => d.h3,
+          getFillColor: (d) =>
+            d ? colorForValue(d[state.indicator], state.indicator) : TRANSPARENT,
+          extruded: false,
+          stroked: true,
+          getLineColor: [0, 0, 0, 80],
+          lineWidthMinPixels: 0.5,
+          opacity: state.opacity,
+          pickable: true,
+          updateTriggers: {
+            getFillColor: [state.indicator],
+          },
+        });
+      }
+
+      const overlay = new deck.MapboxOverlay({
+        layers: [],
+        getTooltip: ({ object }) => {
+          if (!object) return null;
+          return {
+            html: `
+              <b>UCDP hex</b><br/>
+              h3: ${object.h3}<br/>
+              event_count: ${object.event_count}<br/>
+              total_deaths: ${object.total_deaths}<br/>
+              civilian_deaths: ${object.civilian_deaths}
+            `,
+            style: {
+              "background": "rgba(255,255,255,0.95)",
+              "color": "#222",
+              "padding": "6px 10px",
+              "border-radius": "4px",
+              "font-size": "12px",
+              "box-shadow": "0 2px 8px rgba(0,0,0,0.3)",
+            },
+          };
+        },
+      });
+      map.addControl(overlay);
+
+      function refreshOverlay() {
+        overlay.setProps({ layers: [buildHexLayer()] });
+      }
+
+      let fetchAbort = null;
+      let fetchDebounce = null;
+      function scheduleFetch() {
+        clearTimeout(fetchDebounce);
+        fetchDebounce = setTimeout(doFetch, 250);
+      }
+
+      async function doFetch() {
+        const b = map.getBounds();
+        const z = map.getZoom();
+        const res = resolutionForZoom(z);
+        state.resolution = res;
+        const bboxStr = `${b.getWest()},${b.getSouth()},${b.getEast()},${b.getNorth()}`;
+        const qs = new URLSearchParams();
+        qs.set("bbox", bboxStr);
+        qs.set("resolution", String(res));
+        if (state.tov)     qs.set("type_of_violence", state.tov);
+        if (state.yearMin) qs.set("year_min", state.yearMin);
+        if (state.yearMax) qs.set("year_max", state.yearMax);
+        const url = `${tileServer}/aggregate?${qs.toString()}`;
+
+        if (fetchAbort) fetchAbort.abort();
+        fetchAbort = new AbortController();
+        try {
+          const r = await fetch(url, { signal: fetchAbort.signal });
+          if (!r.ok) {
+            console.warn("aggregate failed", r.status);
+            return;
+          }
+          const j = await r.json();
+          state.hexes = j.hexes || [];
+          setFilterDisplay();
+          refreshOverlay();
+        } catch (e) {
+          if (e.name !== "AbortError") console.warn(e);
+        }
+      }
+
+      map.on("load", () => {
+        renderLegend(state.indicator);
+        wireControls();
+        setFilterDisplay();
+        scheduleFetch();
+      });
+      map.on("moveend", scheduleFetch);
+
+      function wireControls() {
+        const indicatorSel = document.getElementById("indicator");
+        const tovSel = document.getElementById("tov");
+        const yearMin = document.getElementById("year-min");
+        const yearMax = document.getElementById("year-max");
+        const opacity = document.getElementById("opacity");
+
+        indicatorSel.value = state.indicator;
+        tovSel.value = state.tov;
+        yearMin.value = state.yearMin;
+        yearMax.value = state.yearMax;
+
+        indicatorSel.addEventListener("change", (e) => {
+          state.indicator = e.target.value;
+          renderLegend(state.indicator);
+          setFilterDisplay();
+          syncStateToUrl();
+          refreshOverlay();
+        });
+
+        const onFilterChange = () => {
+          state.tov = tovSel.value;
+          state.yearMin = yearMin.value;
+          state.yearMax = yearMax.value;
+          setFilterDisplay();
+          syncStateToUrl();
+          scheduleFetch();
+        };
+        tovSel.addEventListener("change", onFilterChange);
+        yearMin.addEventListener("change", onFilterChange);
+        yearMax.addEventListener("change", onFilterChange);
+
+        opacity.addEventListener("input", (e) => {
+          state.opacity = parseFloat(e.target.value) / 100;
+          refreshOverlay();
+        });
+      }
+    </script>
+  </body>
+</html>
